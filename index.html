@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CloudMoon Browser</title>
+<style>
+:root{--bg:#141a3a;--bg2:#222b5c;--ink:#eef0ff;--dim:#9aa3d6;--moon:#f6e7b8;--acc:#8fb8ff;--bad:#ff9b9b}
+@media (prefers-color-scheme:light){:root{--bg:#dfe5ff;--bg2:#c3cdf5;--ink:#1a2250;--dim:#4d588f;--acc:#3a63c8;--bad:#b3261e}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:radial-gradient(circle at 20% 10%,var(--bg2),var(--bg) 60%);color:var(--ink);font-family:"Hiragino Maru Gothic ProN","Yu Gothic",system-ui,sans-serif;display:flex;flex-direction:column}
+.row{display:flex;align-items:center;gap:8px;padding:8px 14px;flex-wrap:wrap}
+.logo{width:22px;height:22px;border-radius:50%;background:var(--moon);box-shadow:inset -6px -3px 0 rgba(0,0,0,.18)}
+h1{font-size:1.05rem;margin:0 6px 0 0}
+input,select,button{font:inherit;color:var(--ink);background:transparent;border:1px solid var(--dim);border-radius:99px;padding:6px 14px}
+input{flex:1;min-width:160px}
+button{cursor:pointer}
+button.p{background:var(--moon);color:#1a2250;border-color:var(--moon);font-weight:700}
+:is(input,select,button,canvas):focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.info{display:flex;gap:14px;padding:0 14px 6px;font-size:.82rem;color:var(--dim);flex-wrap:wrap}
+.info b{color:var(--ink)}#err{color:var(--bad)}
+main{flex:1;min-height:0;padding:0 14px 14px;display:flex}
+#stage{flex:1;background:#05071a;border-radius:16px;display:grid;place-items:center;overflow:hidden;position:relative}
+canvas{max-width:100%;max-height:100%;aspect-ratio:16/9;background:#000;cursor:default;touch-action:none}
+#ime{position:absolute;opacity:0;width:1px;height:1px;left:0;top:0}
+</style>
+</head>
+<body>
+<div class="row">
+  <span class="logo"></span><h1>CloudMoon Browser</h1>
+  <input id="key" type="text" value="2VJ0rVFVFtgTw47b1eb486cf97a5e8049c51843ba7f011d51" aria-label="APIキー" spellcheck="false">
+  <select id="reg" aria-label="リージョン">
+    <option value="production-sfo">米国西海岸 (SFO)</option>
+    <option value="production-lon">ロンドン (LON)</option>
+    <option value="production-ams">アムステルダム (AMS)</option>
+  </select>
+  <button class="p" id="go">接続</button><button id="off">切断</button><button id="fs">全画面</button>
+</div>
+<div class="row" style="padding-top:0">
+  <button id="bk" aria-label="戻る">◁</button><button id="fw" aria-label="進む">▷</button><button id="rl" aria-label="再読み込み">↻</button>
+  <input id="addr" type="text" placeholder="URLまたは検索ワード" aria-label="アドレス" spellcheck="false">
+</div>
+<div class="info"><span>状態: <b id="st">未接続</b></span><span>Ping: <b id="ping">--</b> ms</span><span id="err"></span></div>
+<main><div id="stage"><canvas id="cv" width="1280" height="720" tabindex="0"></canvas><input id="ime" aria-hidden="true" tabindex="-1" autocomplete="off"></div></main>
+
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('cv'),cx=cv.getContext('2d'),W=1280,H=720;
+let ws=null,seq=0,pend=new Map(),sid=null,pingT=null;
+cx.fillStyle='#05071a';cx.fillRect(0,0,W,H);
+
+function send(method,params={},session=true){
+  return new Promise((res,rej)=>{
+    if(!ws||ws.readyState!==1)return rej(new Error('closed'));
+    const id=++seq,m={id,method,params};if(session&&sid)m.sessionId=sid;
+    pend.set(id,{res,rej});ws.send(JSON.stringify(m));
+  });
+}
+const err=m=>{$('err').textContent=m||''};
+
+async function connect(){
+  err();disconnect(true);
+  const k=$('key').value.trim();if(!k){err('APIキーを入力してください');return}
+  $('st').textContent='接続中…';
+  ws=new WebSocket('wss://'+$('reg').value+'.browserless.io/?token='+encodeURIComponent(k));
+  ws.onmessage=e=>{
+    const d=JSON.parse(e.data);
+    if(d.id&&pend.has(d.id)){const p=pend.get(d.id);pend.delete(d.id);d.error?p.rej(new Error(d.error.message)):p.res(d.result)}
+    else if(d.method==='Page.screencastFrame'){
+      const p=d.params;
+      send('Page.screencastFrameAck',{sessionId:p.sessionId}).catch(()=>{});
+      const im=new Image();im.onload=()=>cx.drawImage(im,0,0,W,H);im.src='data:image/jpeg;base64,'+p.data;
+    }else if(d.method==='Page.frameNavigated'&&!d.params.frame.parentId){
+      if(document.activeElement!==$('addr'))$('addr').value=d.params.frame.url;
+    }
+  };
+  ws.onerror=()=>{err('接続に失敗しました。キー・リージョン・プランを確認してください。');$('st').textContent='未接続'};
+  ws.onclose=()=>{if($('st').textContent!=='未接続'){$('st').textContent='切断されました'}clearInterval(pingT)};
+  ws.onopen=async()=>{
+    try{
+      const t=await send('Target.createTarget',{url:'about:blank'},false);
+      const a=await send('Target.attachToTarget',{targetId:t.targetId,flatten:true},false);
+      sid=a.sessionId;
+      await send('Page.enable');
+      await send('Emulation.setDeviceMetricsOverride',{width:W,height:H,deviceScaleFactor:1,mobile:false});
+      await send('Page.startScreencast',{format:'jpeg',quality:60,maxWidth:W,maxHeight:H,everyNthFrame:1});
+      await send('Page.navigate',{url:'https://www.google.com'});
+      $('st').textContent='接続中(クラウドで実行中)';
+      pingT=setInterval(async()=>{const t0=performance.now();try{await send('Browser.getVersion',{},false);$('ping').textContent=Math.round(performance.now()-t0)}catch(e){}},3000);
+    }catch(e){err('開始に失敗: '+e.message);$('st').textContent='未接続'}
+  };
+}
+function disconnect(quiet){
+  clearInterval(pingT);sid=null;
+  if(ws){const w=ws;ws=null;w.onclose=null;try{w.close()}catch(e){}}
+  pend.clear();if(!quiet){$('st').textContent='未接続';$('ping').textContent='--';cx.fillStyle='#05071a';cx.fillRect(0,0,W,H)}
+}
+
+function pos(e){const r=cv.getBoundingClientRect();return{x:Math.round((e.clientX-r.left)*W/r.width),y:Math.round((e.clientY-r.top)*H/r.height)}}
+const mod=e=>(e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0);
+const bt=['left','middle','right'];
+const mouse=(type,e,extra={})=>sid&&send('Input.dispatchMouseEvent',{type,...pos(e),button:bt[e.button]||'left',buttons:e.buttons,clickCount:1,modifiers:mod(e),...extra}).catch(()=>{});
+cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);$('ime').focus();mouse('mousePressed',e)});
+cv.addEventListener('pointerup',e=>mouse('mouseReleased',e));
+cv.addEventListener('pointermove',e=>mouse('mouseMoved',e,{button:'none'}));
+cv.addEventListener('wheel',e=>{e.preventDefault();mouse('mouseWheel',e,{deltaX:e.deltaX,deltaY:e.deltaY})},{passive:false});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+
+const VK={Backspace:8,Tab:9,Enter:13,Escape:27,Delete:46,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,Home:36,End:35,PageUp:33,PageDown:34};
+const ime=$('ime');let comp=false;
+ime.addEventListener('compositionstart',()=>comp=true);
+ime.addEventListener('compositionend',e=>{comp=false;if(e.data&&sid)send('Input.insertText',{text:e.data}).catch(()=>{});ime.value=''});
+ime.addEventListener('keydown',e=>{
+  if(comp||e.isComposing||e.key==='Process'||!sid)return;
+  const vk=VK[e.key],printable=e.key.length===1&&!e.ctrlKey&&!e.metaKey;
+  if(!vk&&!printable)return;
+  e.preventDefault();
+  const base={key:e.key,code:e.code,modifiers:mod(e),windowsVirtualKeyCode:vk||e.key.toUpperCase().charCodeAt(0)};
+  const text=e.key==='Enter'?'\r':(printable?e.key:undefined);
+  send('Input.dispatchKeyEvent',{type:text?'keyDown':'rawKeyDown',...base,...(text?{text}:{})}).catch(()=>{});
+  send('Input.dispatchKeyEvent',{type:'keyUp',...base}).catch(()=>{});
+});
+ime.addEventListener('paste',e=>{const t=e.clipboardData.getData('text');if(t&&sid){e.preventDefault();send('Input.insertText',{text:t}).catch(()=>{})}});
+
+function go(){
+  let v=$('addr').value.trim();if(!v||!sid)return;
+  if(!/^[a-z]+:\/\//i.test(v))v=/^[\w-]+(\.[\w-]+)+(\/|$)/.test(v)?'https://'+v:'https://www.google.com/search?q='+encodeURIComponent(v);
+  send('Page.navigate',{url:v}).catch(e=>err(e.message));
+}
+$('addr').onkeydown=e=>{if(e.key==='Enter')go()};
+const hist=d=>sid&&send('Runtime.evaluate',{expression:d>0?'history.forward()':'history.back()'}).catch(()=>{});
+$('bk').onclick=()=>hist(-1);$('fw').onclick=()=>hist(1);
+$('rl').onclick=()=>sid&&send('Page.reload').catch(()=>{});
+$('go').onclick=connect;$('off').onclick=()=>disconnect();
+$('fs').onclick=()=>{const s=$('stage');(s.requestFullscreen||s.webkitRequestFullscreen||(()=>{})).call(s)};
+</script>
+</body>
+</html>
